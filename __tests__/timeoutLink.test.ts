@@ -283,3 +283,72 @@ Content-Type: application/json
     }, 10);
   });
 }
+
+
+test('keeps observable open across @defer hasNext chunks (#89)', done => {
+  const deferLink = new ApolloLink(() => {
+    return new Observable(observer => {
+      setTimeout(() => {
+        observer.next({ data: { foo: { bar: 'partial' } }, hasNext: true } as any);
+      }, 20);
+      setTimeout(() => {
+        observer.next({ data: { foo: { bar: 'final' } }, hasNext: false } as any);
+        observer.complete();
+      }, 60);
+    });
+  });
+
+  const chunks: any[] = [];
+  executeWrapper(new TimeoutLink(TEST_TIMEOUT).concat(deferLink), { query }).subscribe({
+    next(value) {
+      chunks.push(value);
+    },
+    error(err) {
+      done.fail(err);
+    },
+    complete() {
+      expect(chunks).toHaveLength(2);
+      expect(chunks[0].hasNext).toBe(true);
+      expect(chunks[1].hasNext).toBe(false);
+      expect(chunks[1].data.foo.bar).toBe('final');
+      done();
+    }
+  });
+});
+
+test('premature complete regression: first hasNext chunk must not end the stream', done => {
+  let completedEarly = false;
+  const deferLink = new ApolloLink(() => {
+    return new Observable(observer => {
+      observer.next({ data: { a: 1 }, hasNext: true } as any);
+      setTimeout(() => {
+        if (completedEarly) {
+          done.fail('observable completed after first hasNext chunk');
+          return;
+        }
+        observer.next({ data: { a: 2 }, hasNext: false } as any);
+        observer.complete();
+      }, 30);
+    });
+  });
+
+  const seen: any[] = [];
+  executeWrapper(new TimeoutLink(TEST_TIMEOUT).concat(deferLink), { query }).subscribe({
+    next(value) {
+      seen.push(value);
+      if (seen.length === 1) {
+        // Allow a turn for a buggy complete() to run
+        setTimeout(() => {
+          completedEarly = seen.length === 1 && false;
+        }, 0);
+      }
+    },
+    complete() {
+      expect(seen).toHaveLength(2);
+      done();
+    },
+    error(err) {
+      done.fail(err);
+    }
+  });
+});

@@ -64,42 +64,52 @@ export default class TimeoutLink extends ApolloLink {
       let timer: any;
 
       // listen to chainObservable for result and pass to localObservable if received before timeout
+      const armTimeout = () => {
+        timer = setTimeout(() => {
+          if (controller) {
+            if (controller.signal.aborted) {
+              // already aborted from somewhere else
+              return;
+            }
+
+            controller.abort(); // abort fetch operation
+
+            // if the AbortController in the operation context is one we created,
+            // it's now "used up", so we need to remove it to avoid blocking any
+            // future retry of the operation.
+            const context = operation.getContext();
+            const fetchOptions = context.fetchOptions || {};
+            if (fetchOptions.controller === ourController && fetchOptions.signal === ourController.signal) {
+              operation.setContext({ ...fetchOptions, controller: undefined, signal: undefined });
+            }
+          }
+
+          observer.error(new TimeoutError('Timeout exceeded', requestTimeout, this.statusCode));
+          subscription.unsubscribe();
+        }, requestTimeout);
+      };
+
+      // listen to chainObservable for result and pass to localObservable if received before timeout
       const subscription = chainObservable.subscribe(
         (result) => {
           clearTimeout(timer);
           observer.next(result);
+          // @defer / multipart responses set hasNext while more chunks remain (#89).
+          // Keep the observable open and re-arm the idle timeout until the final chunk.
+          if ((result as FetchResult & { hasNext?: boolean })?.hasNext) {
+            armTimeout();
+            return;
+          }
           observer.complete();
         },
         (error) => {
           clearTimeout(timer);
           observer.error(error);
-          observer.complete();
         }
       );
 
       // if timeout expires before observable completes, abort call, unsubscribe, and return error
-      timer = setTimeout(() => {
-        if (controller) {
-          if (controller.signal.aborted) {
-            // already aborted from somewhere else
-            return;
-          }
-
-          controller.abort(); // abort fetch operation
-
-          // if the AbortController in the operation context is one we created,
-          // it's now "used up", so we need to remove it to avoid blocking any
-          // future retry of the operation.
-          const context = operation.getContext();
-          const fetchOptions = context.fetchOptions || {};
-          if(fetchOptions.controller === ourController && fetchOptions.signal === ourController.signal) {
-             operation.setContext({ ...fetchOptions, controller: undefined, signal: undefined });
-          }
-        }
-
-        observer.error(new TimeoutError('Timeout exceeded', requestTimeout, this.statusCode));
-        subscription.unsubscribe();
-      }, requestTimeout);
+      armTimeout();
 
       const cancelTimeout = () => {
         clearTimeout(timer);
